@@ -1,193 +1,103 @@
 # Rasad
 
-An asynchronous job-search agent for two Iranian job boards, [JobVision](https://jobvision.ir) and [Jobinja](https://jobinja.ir). It scrapes new postings, filters them against your search profiles with a Persian-aware rule engine, stores them in SQLite, and sends the matches to a Telegram channel.
+**LLM resume tailoring fails in production when models invent numbers, skills, or experience IDs. Rasad enforces deterministic code-level guardrails and atomic state transitions before rendering PDFs or notifying the operator.**
+
+Rasad is an asynchronous job-monitoring and bilingual (Persian/English) resume-tailoring agent built with Python 3.12, Playwright, `selectolax`, Pydantic v2, `aiosqlite`, Gemini REST API, and Chromium. It scrapes job postings, filters them with a Persian-aware rule engine, detects cross-platform duplicates, tailors a structured master resume with strict anti-hallucination validation, renders both clean ATS and highlighted review PDFs, and runs a two-way Telegram human-in-the-loop (HITL) approval workflow.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    A["Playwright + selectolax<br/>(JobVision & Jobinja)"] --> B["Persian Rule Engine<br/>+ Cross-Platform Dedup"]
+    B --> C["Atomic SQLite State<br/>(aiosqlite CAS)"]
+    C --> D["Gemini Tailoring<br/>+ Code Guardrails & 1x Retry"]
+    D --> E["Deterministic ChangeSet<br/>+ Dual Chromium PDFs (ATS / Review)"]
+    E --> F["Two-Way Telegram Bot<br/>(HITL Approve / Regenerate / Skip)"]
+```
 
 ## Status
 
 | Phase | Scope | State |
 | --- | --- | --- |
-| 1 | Scrape → filter → persist → notify via Telegram | ✅ Done (Tasks 1–6) |
-| 2 | Tailor the master resume to a job with an LLM (Gemini), review and approve it from Telegram | Planned (Tasks 7–10) |
-| 3 | Submit the approved application on the job board | Planned (Tasks 11–12) |
+| 1 | Async scraping, Persian rule engine, SQLite state, Telegram notifications (Tasks 1-6) | Done |
+| 2 | Cross-platform duplicate detection, Gemini tailoring + zero-hallucination guardrails, ChangeSet + dual PDF rendering, two-way Telegram HITL review bot (Tasks 7-10) | Done |
+| 3 | Apply-flow probe script with redaction tests & automated board submission (Tasks 11-12) | In Progress (Task 11 part 1 committed) |
 
-The task prompts live in [tasks/](tasks/).
+Task specifications live in [tasks/](tasks/) and the build contract is documented in [CLAUDE.md](CLAUDE.md).
 
-## How it works
+## Key Engineering Decisions
 
-Each run goes through four steps:
+- **Code-Level Zero-Hallucination Guardrail (`src/resume/tailor.py`):** Every `TailoringPlan` returned by the LLM is validated deterministically against the locked IDs of the master resume. The validator rejects unknown or misplaced IDs, duplicate IDs, empty summaries, wrong-language outputs, and any numeric token not present in the master resume (normalizing ASCII and Arabic thousands/decimal separators). Unseen technical terms raise warnings, and any validation errors or warnings trigger a single self-correction retry listing the exact violations before failing safely.
+- **Deterministic ChangeSet & Dual Chromium PDFs (`src/resume/changes.py`, `src/resume/render.py`):** The LLM never reports its own edits. Diffs are computed in Python against the master resume to drive a highlighted **Review PDF** (with `<mark>` tags, warnings box, removed items list, and Jalali/Gregorian date formatting) alongside a clean single-column **ATS PDF** rendered offline via Chromium with embedded Vazirmatn fonts.
+- **Atomic State Machine & Idempotent Bot (`src/database.py`, `src/bot/service.py`):** All job status transitions (`NEW -> NOTIFIED -> TAILORED -> APPROVED / SKIPPED`) use an atomic SQLite compare-and-set (`transition_status`) guarded by `can_transition` and schema-versioned migrations (`PRAGMA user_version` with automatic `{db_path}.bak-v{version}` backups). Double-taps in Telegram or daemon restarts cannot queue or bill a tailoring run twice.
+- **Cross-Platform Deduplication (`src/duplicates.py`):** Transitive union-find groups probable duplicates across boards using normalized company keys, bilingual title token overlap, and a configurable time window, labeling groups without hiding postings.
+- **Privacy-First Logging:** Prompts, tailoring plans, resume text, and cover letters are never written to logs; log lines emit only IDs, counts, and token usage.
+- **Offline Test Suite (`tests/`):** 21 test modules covering 800+ offline `pytest` assertions across parsers, rule matching, duplicate clustering, state transitions, guardrail validation, PDF rendering, bot callbacks, and probe redaction without requiring network access or a live browser.
 
-1. **Scrape.** Playwright opens the search pages for every keyword in your profiles, one platform at a time. A job's detail page is visited only when the job is not already in the database.
-2. **Filter.** The rule engine checks each job against every search profile:
-   - at least one keyword appears as a whole word in the title or description;
-   - no exclusion keyword appears in the title;
-   - the city and work mode satisfy the profile's location rules.
-3. **Persist.** Matching jobs are saved as `NEW`. Jobs that match no profile are saved as `IGNORED`, so they are not scraped again.
-4. **Notify.** Every `NEW` job is sent to Telegram and becomes `NOTIFIED`. If a send fails, the job stays `NEW` and is retried on the next run.
+## Quick Start
 
-Persian and English text are normalized the same way before matching. Messages and the database keep the original text.
-
-## Requirements
-
-- Linux (developed on Ubuntu 25.10)
-- Python 3.11 or newer (the repository pins 3.12 in `.python-version`)
-- [uv](https://docs.astral.sh/uv/)
-- A Telegram bot token from [@BotFather](https://t.me/BotFather) and a channel where the bot is an admin
-- From Iran: a local HTTP or SOCKS proxy for PyPI, the Playwright download, and Telegram
-
-## Installation
+Requires Python 3.11+ (3.12 recommended) and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 uv sync
 uv run playwright install chromium
-cp config/.env.example config/.env   # then fill in the values
-uv run pytest
+cp config/.env.example config/.env
 ```
 
-### Installing behind a proxy
+Fill in `config/.env` (Telegram tokens, allowed user IDs, `GEMINI_API_KEY`, optional proxy settings) and configure your search profiles in `config/config.yaml` and master resume in `config/master_resume.yaml` (see `config/master_resume.example.yaml`).
 
-From an Iranian connection, `files.pythonhosted.org` is often unreachable, and `uv sync` fails with `client error (Connect) … operation timed out`. Point uv at your local proxy through environment variables:
-
-```bash
-export HTTP_PROXY=http://127.0.0.1:10808
-export HTTPS_PROXY=http://127.0.0.1:10808
-export UV_HTTP_TIMEOUT=120
-uv sync
-```
-
-Replace `10808` with your proxy's port. To keep these settings, add the lines to `~/.zshrc` or `~/.bashrc`.
-
-Do not wrap uv in `proxychains4` while these variables are set. uv already connects to the proxy itself, so proxychains would route the proxy connection through the proxy again, and every download fails with `socket error or timeout`.
-
-`uv run playwright install chromium` uses the same variables. Playwright may print `your OS is not officially supported` and download the Ubuntu 24.04 build; that is expected.
-
-## Configuration
-
-### Secrets: `config/.env`
-
-Copy [config/.env.example](config/.env.example) to `config/.env`. This file is gitignored and must never be committed.
-
-| Variable | Required | Description |
-| --- | --- | --- |
-| `TELEGRAM_BOT_TOKEN` | Yes | Bot token from @BotFather |
-| `TELEGRAM_CHAT_ID` | Yes | `@channelname` or a numeric ID such as `-1001234567890` |
-| `TELEGRAM_PROXY_URL` | From Iran | Proxy for Telegram API calls, e.g. `socks5://127.0.0.1:10808` or `http://127.0.0.1:10808` |
-| `DB_PATH` | No | SQLite file, default `data/jobs.db` |
-| `HEADLESS` | No | `true` or `false`; `--headful` overrides it |
-
-The Telegram notifier ignores `HTTP_PROXY` and `HTTPS_PROXY`. If Telegram is filtered on your connection, set `TELEGRAM_PROXY_URL` even when those variables are exported.
-
-### Search rules: `config/config.yaml`
-
-```yaml
-scheduler:
-  interval_minutes: 30          # how often --daemon runs the pipeline
-  active_hours: "08:00-23:00"   # runs outside this window are skipped; may cross midnight
-  timezone: "Asia/Tehran"
-
-scraping:
-  enabled_platforms: ["jobvision", "jobinja"]
-  max_pages_per_keyword: 2
-
-city_aliases:                   # canonical city key → spellings found in postings
-  mashhad: ["mashhad", "مشهد"]
-  tehran: ["tehran", "تهران"]
-
-search_profiles:
-  - profile_name: "AI & Automation"
-    keywords: ["AI", "هوش مصنوعی", "n8n", "Agentic", "LLM", "RAG"]
-    exclude_keywords: ["کارآموز", "Intern"]
-    location_rules:
-      - city: "mashhad"
-        remote_only: false      # Mashhad: on-site, hybrid, and remote
-      - city: "ALL"
-        remote_only: true       # any other or unknown city: remote only
-```
-
-How the rules are applied:
-
-- **Keywords** match whole words, case-insensitively. Spaces inside a keyword match any whitespace. A Latin keyword also matches its plural with a trailing `s` (`LLM` matches `LLMs`).
-- **Location rules.** A rule for the job's own city takes precedence. If no rule names the job's city, the `ALL` rule decides. If there is no `ALL` rule either, the job is rejected. A profile with no location rules accepts every location.
-- **Work mode** comes from structured fields and labels on the job page, never from the free-text description. When it cannot be determined, it is `ONSITE`.
-
-## Usage
-
-### First run
-
-Both sites sit behind Cloudflare. Run once with a visible browser so you can pass a challenge by hand if one appears. The session is saved to `data/browser_state/` and reused by later headless runs.
+First run (visible browser to pass Cloudflare and save session cookies to `data/browser_state/`):
 
 ```bash
 uv run python main.py --once --headful
 ```
 
-The first run with an empty database visits many detail pages (about 6 seconds each), so it takes a while. A heartbeat in the log shows that it is still making progress.
-
-### Regular runs
+## CLI Modes & Verification
 
 ```bash
-uv run python main.py --once     # run the pipeline once, e.g. from cron or a systemd timer
-uv run python main.py --daemon   # run every interval_minutes until Ctrl+C or SIGTERM
-```
+# Pipeline & bot modes
+uv run python main.py --once                  # Run scrape -> filter -> notify once
+uv run python main.py --daemon                # Run on schedule + Telegram review bot
+uv run python main.py --bot                   # Run only the Telegram review bot
+uv run python main.py --reevaluate --dry-run  # Preview profile changes without mutating DB
+uv run python main.py --reevaluate --since-days 30
 
-| Option | Description |
-| --- | --- |
-| `--once` | Run the pipeline once and exit |
-| `--daemon` | Run on the schedule in `config/config.yaml` |
-| `--headful` | Show the browser window |
-| `--debug-capture` | Save intercepted JSON and HTML under `data/debug/` |
+# Standalone resume tailoring & PDF rendering
+uv run python -m src.resume.tailor --job <platform>:<external_id> [--save]
+uv run python -m src.resume.render --resume-id N
 
-`--once` exit codes:
-
-| Code | Meaning |
-| --- | --- |
-| 0 | Success |
-| 1 | Fatal error in settings, config, or the database |
-| 2 | Finished with problems: a platform failed, or some notifications are still pending |
-| 130 | Interrupted |
-
-### Logs
-
-Logs go to the console at INFO level and to `data/logs/job_hunter.log` at DEBUG level. The file rotates at 10 MB and is kept for 14 days.
-
-### Probing a site
-
-When a site changes its pages or API, the probe opens a page in a visible browser and saves every JSON response and the HTML to `data/debug/{platform}/`:
-
-```bash
-uv run python -m scripts.probe --platform jobinja --keyword "هوش مصنوعی"
-uv run python -m scripts.probe --platform jobvision --keyword AI --wait 20
-uv run python -m scripts.probe --platform jobinja --url <job detail URL> --headless
-```
-
-## Project layout
-
-```text
-main.py                  entry point: --once and --daemon
-config/                  config.yaml, .env.example (and your .env)
-src/
-  models.py              settings, config models, JobPost, job statuses
-  rule_engine.py         Persian-aware keyword and location matching
-  database.py            SQLite persistence (aiosqlite)
-  notifier/telegram.py   Telegram delivery (httpx)
-  scrapers/              Playwright scrapers for JobVision and Jobinja
-  utils.py               text normalization and human-like delays
-scripts/probe.py         live-site capture tool for building scrapers
-tests/                   pytest suite (no network, no browser)
-tasks/                   build task prompts
-data/                    runtime files: database, logs, browser state (gitignored)
-```
-
-## Data and privacy
-
-Everything under `data/` is created at run time and is gitignored: the database, logs, browser sessions, and debug captures. `config/.env` is gitignored as well. Phase 2 adds `inputs/` and `config/master_resume.yaml` for your resume; those must never be committed either.
-
-## Development
-
-The project is built task by task with Claude Code. [CLAUDE.md](CLAUDE.md) is the shared contract: interfaces, rules, and which files each task may change. The prompts are in [tasks/](tasks/), and [task-implement-flow.md](task-implement-flow.md) describes the workflow for each task (in Persian).
-
-Run the tests:
-
-```bash
+# Offline test suite (no network, no API keys, no live browser needed)
 uv run pytest
 ```
 
-The tests are plain synchronous functions that use `asyncio.run()`. They need neither the network nor a browser.
+`--once` and `--reevaluate` exit codes: `0` success, `1` fatal config/DB error, `2` partial failure (platform or notification issue), `130` interrupted.
+
+## Project Layout
+
+```text
+main.py                  CLI entry point (--once, --daemon, --bot, --reevaluate)
+config/                  config.yaml, .env.example, master_resume.example.yaml
+prompts/                 Jinja2 LLM system & user templates (tailor_system.md, tailor_user.md)
+templates/               HTML/CSS templates for Chromium ATS & review PDFs
+assets/fonts/            Embedded Vazirmatn fonts
+scripts/                 probe.py (live capture) and apply_probe.py
+src/
+  models.py              Pydantic v2 settings, config models, JobPost, status state machine
+  database.py            Async SQLite persistence, schema migrations, atomic CAS transitions
+  rule_engine.py         Persian-aware keyword & location rule engine
+  duplicates.py          Cross-platform union-find duplicate detection
+  utils.py               Persian/English text normalization & human-like delays
+  scrapers/              Async Playwright + selectolax scrapers (JobVision, Jobinja)
+  notifier/              httpx Telegram channel notifier
+  llm/                   LLM client abstraction & Gemini REST API adapter
+  resume/                Master resume schema, tailoring guardrails, ChangeSet, Chromium PDF renderer
+  bot/                   Two-way Telegram HITL review bot (callbacks, messages, worker queue)
+tests/                   21 offline pytest modules (800+ tests)
+```
+
+## Data, Privacy & Limitations
+
+- **Runtime data is gitignored:** `data/` (SQLite DB, rotating logs, browser state, debug captures), `config/.env`, and personal resume YAML files are excluded from version control.
+- **Limitations:**
+  - Scrapers currently target two Iranian job boards (JobVision and Jobinja), both sitting behind Cloudflare and requiring an initial `--headful` run to establish browser state.
+  - Automated job-board form submission (Phase 3, Task 12) is not yet enabled; approved applications currently deliver the clean ATS PDF, cover letter, and job link to the operator's private Telegram review chat.
