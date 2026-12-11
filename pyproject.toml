@@ -1,10 +1,10 @@
 [project]
 name = "rasad"
-version = "0.1.0"
-description = "Async scraper for JobVision and Jobinja with a Persian-aware rule engine, SQLite state, and Telegram notifications"
+version = "0.2.0"
+description = "Async job-monitoring and bilingual LLM resume-tailoring agent with code-level hallucination guardrails, dual Chromium PDFs, and Telegram HITL review"
 readme = "README.md"
 authors = [
-    { name = "behzadiziy", email = "behzadiziy@gmail.com" }
+    { name = "Behzad Eizi", email = "eizi.behzad@gmail.com" }
 ]
 requires-python = ">=3.11"
 dependencies = [
