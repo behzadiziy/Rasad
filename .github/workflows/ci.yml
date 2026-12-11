@@ -13,5 +13,6 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"
-      - run: uv sync 
+      - run: uv sync
+      - run: uv run playwright install --with-deps chromium
       - run: uv run pytest
